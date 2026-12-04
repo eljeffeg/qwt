@@ -300,6 +300,54 @@ necessarily 64-byte aligned: write it as a whole file for mapping (or copy it
 into aligned storage) before borrowing a nonempty index. Use the matching
 symbol type and block size to reopen it. This does not change Serde serialization.
 
+## Building a mapped index directly
+
+Use `write_qwtb_from_file` or `write_hqwb_from_file` for an existing file of
+little-endian `u32` symbols, or `write_qwtb` / `write_hqwb` for a stream.
+These build a v1 file without building an owned tree or a complete encoded
+`Vec`. For example, for a file with 1,000 rows:
+
+```rust,no_run
+use qwt::{write_qwtb_from_file, MappedBuildOptions};
+use std::path::Path;
+
+let stats = write_qwtb_from_file::<512>("symbols.u32le", 1_000, "index.qwtb", MappedBuildOptions {
+    scratch_dir: Path::new("/scratch"),
+    io_buffer_bytes: 256 * 1024,
+    max_scratch_bytes: 12_000,
+})?;
+println!("{} scratch bytes at peak, {} index bytes", stats.peak_scratch_bytes, stats.output_bytes);
+# Ok::<(), std::io::Error>(())
+```
+
+Use `QwtView::<u32, 512>` to reopen this example. Both writers support 256-
+and 512-symbol blocks. Stream builders first spool the input. File-backed
+builders validate the expected row count and read the source directly as the
+first generation. Keep that file unchanged throughout the build. HQWB writers use the same
+deterministic Huffman ordering as the owned encoder; readers also accept older
+v1 files written with a different tie order. The scratch
+cap counts logical bytes, including pending buffered writes: a file-backed
+build counts the original source once throughout, in addition to up to two
+private partition generations. Each file-backed partition uses the fewest
+whole bytes needed for the largest input symbol (one to four). Eight bytes
+per row suffice for HQWB and for QWTB with symbols at most 65,535; QWTB with
+wider symbols can need ten or twelve. Eight bytes per row suffice for
+streaming input (the caller's stream is excluded). The cap
+excludes allocated-block overhead and both staged and published output. The
+destination filesystem must accommodate the index independently.
+
+`io_buffer_bytes` limits builder-owned I/O buffer capacity, not total process
+memory. For HQWB, reserve another 16 MiB for non-I/O workspace on 64-bit
+builds with the audited collection and dependency versions; see `write_hqwb`
+for assumptions. If the caller already knows an exclusive upper bound on
+staged symbol IDs, use `hqwb_workspace_bytes` to reserve non-I/O workspace
+before calling `write_hqwb_from_file_with_alphabet`. For a dense zero-based
+alphabet, pass its cardinality. Neither figure accounts for caller buffers
+or OS page cache.
+The writer drops scratch files on success and
+error, syncs the completed index before installing it without overwriting an
+existing destination, and does not sync the destination's parent directory.
+
 ## <a name="bib">Bibliography</a>
 1. Roberto Grossi, Ankur Gupta, and Jeffrey Scott Vitter. *High-order entropy-compressed text indexes.* In SODA, pages 841–850. ACM/SIAM, 2003.
 2. Francisco Claude, Gonzalo Navarro, and Alberto Ordóñez Pereira. *The wavelet matrix: An efficient wavelet tree for large alphabets.* Information Systems, 47:15–32, 2015.

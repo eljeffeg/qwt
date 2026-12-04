@@ -16,7 +16,7 @@ use crate::{RankQuad, WTIndexable, WTSupport};
 /// Huffman wavelet tree borrowing each level payload from HQWB bytes.
 pub type HqwtView<'a, T, const B: usize = 256> = HuffQWaveletTree<T, SliceRSQVector<'a, B>>;
 
-const HUFF_LEVEL: usize = LEVEL + 8;
+pub(in crate::quadwt) const HUFF_LEVEL: usize = LEVEL + 8;
 
 impl<'a, T: WTIndexable, const B: usize> HqwtView<'a, T, B>
 where
@@ -179,46 +179,9 @@ where
         use QwtbError::Invalid;
         let n_levels = self.n_levels;
         let (encode, decode) = (&self.codes_encode, &self.codes_decode);
-        if n_levels > u32::BITS as usize / 2
-            || (self.n == 0 && (n_levels != 0 || !encode.is_empty() || !decode.is_empty()))
-            || (self.n != 0
-                && (n_levels == 0 || encode.is_empty() || decode.len() != 2 * n_levels + 1))
-        {
-            return Err(Invalid);
-        }
         let levels = self.qvs.get(..n_levels).ok_or(Invalid)?;
         let lens = self.lens.get(..n_levels).ok_or(Invalid)?;
-        let mut bytes = encode_header::<T, B>(b"HQWB", self.n, HUFF_LEVEL * n_levels)?;
-        write_short(&mut bytes, 16, n_levels)?;
-        write_short(&mut bytes, 18, encode.len())?;
-        write_short(&mut bytes, 20, decode.len())?;
-        let table_start = bytes.len();
-        let encode_len = 8 * encode.len();
-        let table_end = decode
-            .iter()
-            .try_fold(table_start + encode_len, |end, bucket| {
-                end.checked_add(4)?
-                    .checked_add(12usize.checked_mul(bucket.len())?)
-            })
-            .ok_or(Invalid)?;
-        reserve_payload(&mut bytes, table_end, levels)?;
-        bytes.resize(table_end, 0);
-        let (encode_bytes, mut decode_bytes) = bytes[table_start..].split_at_mut(encode_len);
-        for (entry, code) in encode_bytes.chunks_exact_mut(8).zip(encode) {
-            entry[..4].copy_from_slice(&code.content.to_le_bytes());
-            entry[4..].copy_from_slice(&code.len.to_le_bytes());
-        }
-        for bucket in decode {
-            let (count, tail) = decode_bytes.split_at_mut(4);
-            count.copy_from_slice(&count_bytes(bucket.len())?);
-            let (entries, tail) = tail.split_at_mut(12 * bucket.len());
-            decode_bytes = tail;
-            for (entry, &(content, symbol)) in entries.chunks_exact_mut(12).zip(bucket) {
-                let index: usize = symbol.as_();
-                entry[..4].copy_from_slice(&content.to_le_bytes());
-                entry[4..].copy_from_slice(&(index as u64).to_le_bytes());
-            }
-        }
+        let mut bytes = huff_header::<T, B>(self.n, n_levels, encode, decode, levels)?;
         let mut previous_len = self.n;
         for (i, (level, &len)) in levels.iter().zip(lens).enumerate() {
             if len == 0 || len > previous_len || (i == 0 && len != self.n) {
@@ -231,6 +194,54 @@ where
         }
         Ok(bytes)
     }
+}
+
+pub(in crate::quadwt) fn huff_header<T: WTIndexable, const B: usize>(
+    n: usize,
+    n_levels: usize,
+    encode: &[PrefixCode],
+    decode: &[Vec<(u32, T)>],
+    levels: &[OwnedRSQVector<B>],
+) -> Result<Vec<u8>, QwtbError> {
+    use QwtbError::Invalid;
+    if n_levels > u32::BITS as usize / 2
+        || (n == 0 && (n_levels != 0 || !encode.is_empty() || !decode.is_empty()))
+        || (n != 0 && (n_levels == 0 || encode.is_empty() || decode.len() != 2 * n_levels + 1))
+    {
+        return Err(Invalid);
+    }
+    let mut bytes = encode_header::<T, B>(b"HQWB", n, HUFF_LEVEL * n_levels)?;
+    write_short(&mut bytes, 16, n_levels)?;
+    write_short(&mut bytes, 18, encode.len())?;
+    write_short(&mut bytes, 20, decode.len())?;
+    let table_start = bytes.len();
+    let encode_len = 8 * encode.len();
+    let table_end = decode
+        .iter()
+        .try_fold(table_start + encode_len, |end, bucket| {
+            end.checked_add(4)?
+                .checked_add(12usize.checked_mul(bucket.len())?)
+        })
+        .ok_or(Invalid)?;
+    reserve_payload(&mut bytes, table_end, levels)?;
+    bytes.resize(table_end, 0);
+    let (encode_bytes, mut decode_bytes) = bytes[table_start..].split_at_mut(encode_len);
+    for (entry, code) in encode_bytes.chunks_exact_mut(8).zip(encode) {
+        entry[..4].copy_from_slice(&code.content.to_le_bytes());
+        entry[4..].copy_from_slice(&code.len.to_le_bytes());
+    }
+    for bucket in decode {
+        let (count, tail) = decode_bytes.split_at_mut(4);
+        count.copy_from_slice(&count_bytes(bucket.len())?);
+        let (entries, tail) = tail.split_at_mut(12 * bucket.len());
+        decode_bytes = tail;
+        for (entry, &(content, symbol)) in entries.chunks_exact_mut(12).zip(bucket) {
+            let index: usize = symbol.as_();
+            entry[..4].copy_from_slice(&content.to_le_bytes());
+            entry[4..].copy_from_slice(&(index as u64).to_le_bytes());
+        }
+    }
+    Ok(bytes)
 }
 
 fn take<'a>(bytes: &mut &'a [u8], count: usize, stride: usize) -> Result<&'a [u8], QwtbError> {

@@ -38,7 +38,7 @@ pub struct HuffQWaveletTree<T, RS, const WITH_PREFETCH_SUPPORT: bool = false> {
     prefetch_support: Option<Vec<PrefetchSupport>>,
 }
 
-mod hqwb;
+pub(super) mod hqwb;
 pub use hqwb::HqwtView;
 
 struct LenInfo(usize, u32); //symbol, len
@@ -92,6 +92,47 @@ fn craft_wm_codes(lengths: &[(usize, u32)], sigma: usize) -> Vec<PrefixCode> {
     assignments
 }
 
+fn huffman_lengths(mut symbol_freqs: Vec<(usize, usize)>) -> Vec<(usize, u32)> {
+    // Make ties deterministic for the owned encoder and bounded writer.
+    symbol_freqs.sort_unstable_by_key(|&(symbol, f)| (f, symbol));
+    let (symbols, mut weights): (Vec<usize>, Vec<usize>) = symbol_freqs.into_iter().unzip();
+    Coding::from_sorted(BitsPerFragment(2), symbols.into_boxed_slice(), &mut weights)
+        .codes()
+        .map(|(&symbol, code)| (symbol, code.len))
+        .collect()
+}
+
+type DecodeTable<T> = Vec<Vec<(u32, T)>>;
+
+pub(super) fn huffman_tables<T>(
+    sigma: usize,
+    symbol_freqs: Vec<(usize, usize)>,
+) -> Option<(Vec<PrefixCode>, DecodeTable<T>)>
+where
+    usize: AsPrimitive<T>,
+    T: Copy + 'static,
+{
+    if symbol_freqs.is_empty() {
+        return Some((Vec::new(), Vec::new()));
+    }
+    let lengths = huffman_lengths(symbol_freqs);
+    let max = lengths.iter().map(|&(_, len)| len).max()?;
+    if max > u32::BITS / 2 {
+        return None;
+    }
+    let codes = craft_wm_codes(&lengths, sigma);
+    let mut decode = vec![Vec::new(); 2 * max as usize + 1];
+    for (i, code) in codes.iter().enumerate() {
+        if code.len != 0 {
+            decode[code.len as usize].push((code.content, i.as_()));
+        }
+    }
+    for bucket in &mut decode {
+        bucket.sort_unstable_by_key(|(content, _)| *content);
+    }
+    Some((codes, decode))
+}
+
 impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> HuffQWaveletTree<T, RS, WITH_PREFETCH_SUPPORT>
 where
     T: WTIndexable,
@@ -140,22 +181,13 @@ where
             freqs[c.as_()] += 1;
         }
 
-        // `Coding::from_sorted` wants frequencies in non-decreasing order.
-        // Ties are broken by symbol to make the code lengths deterministic.
-        let mut symbol_freqs = freqs
-            .into_iter()
-            .enumerate()
-            .filter(|&(_, f)| f != 0)
-            .collect::<Vec<_>>();
-        symbol_freqs.sort_unstable_by_key(|&(symbol, f)| (f, symbol));
-        let (symbols, mut weights): (Vec<usize>, Vec<usize>) = symbol_freqs.into_iter().unzip();
-
-        let coding =
-            Coding::from_sorted(BitsPerFragment(2), symbols.into_boxed_slice(), &mut weights);
-        let lengths = coding
-            .codes()
-            .map(|(&symbol, code)| (symbol, code.len))
-            .collect::<Vec<_>>();
+        let lengths = huffman_lengths(
+            freqs
+                .into_iter()
+                .enumerate()
+                .filter(|&(_, f)| f != 0)
+                .collect(),
+        );
 
         let codes = craft_wm_codes(&lengths, sigma.as_());
 

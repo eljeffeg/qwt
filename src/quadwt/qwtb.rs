@@ -2,7 +2,7 @@
 //! little-endian payloads).
 
 use super::{QWaveletTree, WTIndexable};
-use crate::qvector::rs_qvector::{OwnedRSQVector, SliceRSQVector, SuperblockPlain};
+use crate::qvector::rs_qvector::{OwnedRSQVector, SliceRSQVector, SuperblockPlain, MAX_LEVEL_LEN};
 use crate::qvector::DataLine;
 use crate::utils::msb;
 use crate::{RankQuad, WTSupport};
@@ -132,15 +132,25 @@ where
             return Err(QwtbError::Invalid);
         }
         let levels = self.qvs.get(..self.n_levels).ok_or(QwtbError::Invalid)?;
-        let mut bytes = encode_header::<T, B>(b"QWTB", self.n, LEVEL * levels.len())?;
-        reserve_payload(&mut bytes, HEADER + LEVEL * levels.len(), levels)?;
-        write_word(&mut bytes, 16, sigma);
-        write_short(&mut bytes, 24, levels.len())?;
+        let mut bytes = plain_header::<T, B>(self.n, sigma, levels.len())?;
+        let start = bytes.len();
+        reserve_payload(&mut bytes, start, levels)?;
         for (i, level) in levels.iter().enumerate() {
             write_level(&mut bytes, HEADER + LEVEL * i, level, self.n)?;
         }
         Ok(bytes)
     }
+}
+
+pub(super) fn plain_header<T, const B: usize>(
+    n: usize,
+    sigma: usize,
+    levels: usize,
+) -> Result<Vec<u8>, QwtbError> {
+    let mut bytes = encode_header::<T, B>(b"QWTB", n, LEVEL * levels)?;
+    write_word(&mut bytes, 16, sigma);
+    write_short(&mut bytes, 24, levels)?;
+    Ok(bytes)
 }
 
 pub(super) fn encode_header<T, const B: usize>(
@@ -190,19 +200,27 @@ pub(super) fn write_level<const B: usize>(
     n: usize,
 ) -> Result<(), QwtbError> {
     let data = level.packed_data();
-    if level.len() != n || n >= (1 << 43.min(usize::BITS - 4)) || data.len() != n.div_ceil(256) {
+    if level.len() != n || data.len() != n.div_ceil(256) {
         return Err(QwtbError::Invalid);
     }
-    write_word(bytes, dir + 16, 2 * n);
-    for (i, offset) in level.symbol_offsets().into_iter().enumerate() {
-        write_word(bytes, dir + 88 + 8 * i, offset);
-    }
-
     let (superblocks, samples) = level.rank_select_data();
-    bytes.resize(bytes.len().next_multiple_of(align_of::<DataLine>()), 0);
-    let offset = bytes.len();
-    write_word(bytes, dir, offset);
-    bytes[dir + 8..dir + 12].copy_from_slice(&count_bytes(data.len())?);
+    let counts = [
+        data.len(),
+        superblocks.len(),
+        samples[0].len(),
+        samples[1].len(),
+        samples[2].len(),
+        samples[3].len(),
+    ];
+    let start = bytes.len();
+    let (regions, end) = level_layout(
+        &mut bytes[dir..dir + LEVEL],
+        start,
+        n,
+        level.symbol_offsets(),
+        counts,
+    )?;
+    bytes.resize(regions[0], 0);
     #[cfg(target_endian = "little")]
     {
         const {
@@ -215,9 +233,6 @@ pub(super) fn write_level<const B: usize>(
     for word in data.iter().flat_map(DataLine::words) {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
-    let offset = bytes.len();
-    write_word(bytes, dir + 24, offset);
-    bytes[dir + 32..dir + 36].copy_from_slice(&count_bytes(superblocks.len())?);
     #[cfg(target_endian = "little")]
     {
         const {
@@ -230,11 +245,7 @@ pub(super) fn write_level<const B: usize>(
     for word in superblocks.iter().flat_map(SuperblockPlain::words) {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
-    for (i, sample) in samples.into_iter().enumerate() {
-        let offset = bytes.len();
-        write_word(bytes, dir + 40 + 8 * i, offset);
-        let count_at = dir + 72 + 4 * i;
-        bytes[count_at..count_at + 4].copy_from_slice(&count_bytes(sample.len())?);
+    for sample in samples {
         #[cfg(target_endian = "little")]
         // Safety: u32 has no padding.
         bytes.extend_from_slice(unsafe { packed_bytes(sample) });
@@ -243,6 +254,7 @@ pub(super) fn write_level<const B: usize>(
             bytes.extend_from_slice(&id.to_le_bytes());
         }
     }
+    debug_assert_eq!(bytes.len(), end);
     Ok(())
 }
 
@@ -250,6 +262,46 @@ pub(super) fn write_level<const B: usize>(
 // Safety: T must have no padding or uninitialized bytes.
 unsafe fn packed_bytes<T>(values: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
+}
+
+pub(super) fn level_layout(
+    dir: &mut [u8],
+    start: usize,
+    n: usize,
+    offsets: [usize; 5],
+    counts: [usize; 6],
+) -> Result<([usize; 6], usize), QwtbError> {
+    use QwtbError::Invalid;
+    if n >= MAX_LEVEL_LEN {
+        return Err(Invalid);
+    }
+    write_word(dir, 16, 2 * n);
+    for (i, offset) in offsets.into_iter().enumerate() {
+        write_word(dir, 88 + 8 * i, offset);
+    }
+    let mut at = start
+        .checked_next_multiple_of(align_of::<DataLine>())
+        .ok_or(Invalid)?;
+    let mut regions = [0; 6];
+    for (i, (offset_at, count_at, stride)) in [
+        (0, 8, size_of::<DataLine>()),
+        (24, 32, size_of::<SuperblockPlain>()),
+        (40, 72, 4),
+        (48, 76, 4),
+        (56, 80, 4),
+        (64, 84, 4),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        regions[i] = at;
+        write_word(dir, offset_at, at);
+        dir[count_at..count_at + 4].copy_from_slice(&count_bytes(counts[i])?);
+        at = at
+            .checked_add(counts[i].checked_mul(stride).ok_or(Invalid)?)
+            .ok_or(Invalid)?;
+    }
+    Ok((regions, at))
 }
 
 pub(super) fn write_word(bytes: &mut [u8], at: usize, value: usize) {

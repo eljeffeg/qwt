@@ -56,6 +56,12 @@ pub mod huffqwt;
 mod qwtb;
 pub use qwtb::{QwtView, QwtbError};
 
+mod mapped_build;
+pub use mapped_build::{
+    hqwb_workspace_bytes, write_hqwb, write_hqwb_from_file, write_hqwb_from_file_with_alphabet,
+    write_qwtb, write_qwtb_from_file, MappedBuildOptions, MappedBuildStats,
+};
+
 mod prefetch_support;
 use crate::quadwt::prefetch_support::PrefetchSupport;
 

@@ -36,7 +36,11 @@ pub use qvector::rs_qvector::RSQVector512;
 pub mod quadwt;
 pub use quadwt::huffqwt::{HqwtView, HuffQWaveletTree};
 pub use quadwt::WTIndexable;
-pub use quadwt::{QWaveletTree, QwtView, QwtbError};
+pub use quadwt::{
+    hqwb_workspace_bytes, write_hqwb, write_hqwb_from_file, write_hqwb_from_file_with_alphabet,
+    write_qwtb, write_qwtb_from_file, MappedBuildOptions, MappedBuildStats, QWaveletTree, QwtView,
+    QwtbError,
+};
 
 pub mod binwt;
 pub use binwt::WaveletTree;
