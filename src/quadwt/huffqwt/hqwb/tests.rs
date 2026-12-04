@@ -60,6 +60,24 @@ fn check<const B: usize, RS: WTSupport>(bytes: &[u8], owned: &HuffQWaveletTree<u
             owned.rank(symbol, view.len())
         );
         assert_eq!(view.select(symbol, count), None);
+        let (cursor, owned_cursor) = (view.select_cursor(symbol), owned.select_cursor(symbol));
+        if count == 0 {
+            assert!(cursor.is_none() && owned_cursor.is_none());
+            continue;
+        }
+        let mut cursor = cursor.unwrap();
+        let mut owned_cursor = owned_cursor.unwrap();
+        assert_eq!(cursor.len(), count);
+        assert_eq!(owned_cursor.len(), count);
+        let positions = data.iter().enumerate().filter(|&(_, &v)| v == symbol);
+        for (i, (position, _)) in positions.enumerate() {
+            assert_eq!(cursor.next(), Some(position));
+            assert_eq!(owned_cursor.next(), Some(position));
+            assert_eq!(view.select(symbol, i), Some(position));
+            assert_eq!(cursor.len(), count - i - 1);
+        }
+        assert_eq!(cursor.next(), None);
+        assert_eq!(owned_cursor.next(), None);
     }
     for range in [0..0, 255..513, 511..8193, 8192..data.len()] {
         let mut actual: Vec<_> = view.occs_range(range.clone()).unwrap().collect();
@@ -76,6 +94,24 @@ fn check<const B: usize, RS: WTSupport>(bytes: &[u8], owned: &HuffQWaveletTree<u
 fn writer_fixtures_match_owned_queries_and_alias_payloads() {
     check::<256, _>(&BYTES_256.0, &HQWT256::from(fixture_input()));
     check::<512, _>(&BYTES_512.0, &HQWT512::from(fixture_input()));
+}
+
+#[test]
+fn wide_symbol_does_not_alias_symbol_zero() {
+    let mut bytes = Aligned(BYTES_256.0);
+    // The symbol width lives in the header; decode entries use fixed-width indices.
+    bytes.0[7] = 16;
+    let view = HqwtView::<u128>::from_bytes(&bytes.0).unwrap();
+    assert_eq!(view.rank(0, 1), Some(1));
+    assert_eq!(view.rank_prefetch(0, 1), Some(1));
+    assert_eq!(view.select(0, 0), Some(0));
+    assert_eq!(view.select_cursor(0).unwrap().next(), Some(0));
+
+    let absent = 1u128 << usize::BITS;
+    assert_eq!(view.rank(absent, 1), None);
+    assert_eq!(view.rank_prefetch(absent, 1), None);
+    assert_eq!(view.select(absent, 0), None);
+    assert!(view.select_cursor(absent).is_none());
 }
 
 #[test]
@@ -144,5 +180,6 @@ fn opens_empty_huff_tree() {
     assert_eq!(view.get(0), None);
     assert_eq!(view.rank(0, 0), None);
     assert_eq!(view.select(0, 0), None);
+    assert!(view.select_cursor(0).is_none());
     assert_eq!(view.occs_range(..).unwrap().next(), None);
 }
