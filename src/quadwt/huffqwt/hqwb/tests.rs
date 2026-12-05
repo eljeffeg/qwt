@@ -65,6 +65,10 @@ fn check<const B: usize, RS: WTSupport>(bytes: &[u8], owned: &HuffQWaveletTree<u
             assert!(cursor.is_none() && owned_cursor.is_none());
             continue;
         }
+        let mut detached = HqwtView::<u8, B>::from_bytes(bytes)
+            .unwrap()
+            .select_state::<16>(symbol)
+            .unwrap();
         let mut cursor = cursor.unwrap();
         let mut owned_cursor = owned_cursor.unwrap();
         assert_eq!(cursor.len(), count);
@@ -73,11 +77,13 @@ fn check<const B: usize, RS: WTSupport>(bytes: &[u8], owned: &HuffQWaveletTree<u
         for (i, (position, _)) in positions.enumerate() {
             assert_eq!(cursor.next(), Some(position));
             assert_eq!(owned_cursor.next(), Some(position));
+            assert_eq!(detached.next_in(&view), Some(position));
             assert_eq!(view.select(symbol, i), Some(position));
             assert_eq!(cursor.len(), count - i - 1);
         }
         assert_eq!(cursor.next(), None);
         assert_eq!(owned_cursor.next(), None);
+        assert_eq!(detached.next_in(&view), None);
     }
     for range in [0..0, 255..513, 511..8193, 8192..data.len()] {
         let mut actual: Vec<_> = view.occs_range(range.clone()).unwrap().collect();
@@ -88,12 +94,46 @@ fn check<const B: usize, RS: WTSupport>(bytes: &[u8], owned: &HuffQWaveletTree<u
     }
     assert_eq!(view.select(0, usize::MAX), None);
     assert!(view.occs_range(..=usize::MAX).is_none());
+
+    let mut detached = view.select_state::<16>(0).unwrap();
+    assert_eq!(detached.next_in(&view), Some(0));
+    let mut empty_bytes = [0; HEADER];
+    empty_bytes[..8].copy_from_slice(b"HQWB\x01\x00\x00\x01");
+    empty_bytes[6] = u8::from(B == 512);
+    let empty = HqwtView::<u8, B>::from_bytes(&empty_bytes).unwrap();
+    assert_eq!(detached.next_in(&empty), None);
+    assert_eq!(detached.next_in(&view), None);
 }
 
 #[test]
 fn writer_fixtures_match_owned_queries_and_alias_payloads() {
     check::<256, _>(&BYTES_256.0, &HQWT256::from(fixture_input()));
     check::<512, _>(&BYTES_512.0, &HQWT512::from(fixture_input()));
+}
+
+#[test]
+fn detached_select_skips_after_reopening_view() {
+    fn check<const B: usize>(bytes: &[u8]) {
+        let source = fixture_input();
+        let mut positions = source
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &symbol)| (symbol == 3).then_some(i));
+        let mut detached = {
+            let view = HqwtView::<u8, B>::from_bytes(bytes).unwrap();
+            let mut detached = view.select_state::<16>(3).unwrap();
+            assert_eq!(detached.next_in(&view), positions.next());
+            detached
+        };
+        let reopened = HqwtView::<u8, B>::from_bytes(bytes).unwrap();
+        assert!(detached.skip_to(513));
+        let expected = positions.nth(512).unwrap();
+        assert_eq!(detached.next_in(&reopened), Some(expected));
+        assert_eq!(detached.next_in(&reopened), positions.next());
+    }
+
+    check::<256>(&BYTES_256.0);
+    check::<512>(&BYTES_512.0);
 }
 
 #[test]
@@ -112,6 +152,8 @@ fn wide_symbol_does_not_alias_symbol_zero() {
     assert_eq!(view.rank_prefetch(absent, 1), None);
     assert_eq!(view.select(absent, 0), None);
     assert!(view.select_cursor(absent).is_none());
+    assert!(view.select_state::<16>(absent).is_none());
+    assert_eq!(view.select_state::<16>(0).unwrap().next_in(&view), Some(0));
 }
 
 #[test]
