@@ -28,6 +28,11 @@ pub struct DataLine {
 }
 
 impl DataLine {
+    #[cfg(not(target_endian = "little"))]
+    pub(crate) fn words(&self) -> &[u128; 4] {
+        &self.words
+    }
+
     const MASK: u128 = 3;
 
     const REPEATEDSYMB: [u128; 2] = [

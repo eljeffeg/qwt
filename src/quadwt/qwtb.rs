@@ -1,8 +1,8 @@
-//! Borrowed reader for the fork's plain QWTB v1 format (32-byte header,
-//! 128-byte level entries, and aligned little-endian payloads).
+//! Plain QWTB v1 (32-byte header, 128-byte level entries, and aligned
+//! little-endian payloads).
 
 use super::{QWaveletTree, WTIndexable};
-use crate::qvector::rs_qvector::{SliceRSQVector, SuperblockPlain};
+use crate::qvector::rs_qvector::{OwnedRSQVector, SliceRSQVector, SuperblockPlain};
 use crate::qvector::DataLine;
 use crate::utils::msb;
 use crate::{RankQuad, WTSupport};
@@ -12,16 +12,16 @@ use std::mem::{align_of, size_of};
 /// Plain wavelet tree borrowing every level payload from QWTB bytes.
 pub type QwtView<'a, T, const B: usize = 256> = QWaveletTree<T, SliceRSQVector<'a, B>>;
 
-/// Why a QWTB or HQWB view could not borrow its input.
+/// Why a QWTB or HQWB file could not be read or encoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QwtbError {
-    /// The input is not a supported QWTB or HQWB v1 file for the requested type.
+    /// The file or requested tree type is not supported by QWTB or HQWB v1.
     Unsupported,
     /// A header, directory, or payload region extends past the input.
     Truncated,
     /// A region's file offset or actual address is not sufficiently aligned.
     Misaligned,
-    /// The header, directory, or counters disagree with the encoded data.
+    /// The metadata is inconsistent or does not fit the format.
     Invalid,
 }
 
@@ -104,6 +104,165 @@ where
             prefetch_support: None,
         })
     }
+}
+
+impl<T: WTIndexable, const B: usize, const PFS: bool> QWaveletTree<T, OwnedRSQVector<B>, PFS>
+where
+    usize: AsPrimitive<T>,
+{
+    /// Encode an owned tree as little-endian QWTB v1 bytes, omitting optional prefetch tables.
+    ///
+    /// The returned vector is not guaranteed to be 64-byte aligned. To use
+    /// [`QwtView::from_bytes`], map the whole file or copy into aligned storage.
+    ///
+    /// # Errors
+    /// Returns an error if the tree's dimensions or maximum symbol do not fit the format.
+    /// This is not a validator for trees obtained by deserializing untrusted input.
+    pub fn to_qwtb_bytes(&self) -> Result<Vec<u8>, QwtbError> {
+        let sigma: u64 = num_traits::cast(self.sigma).ok_or(QwtbError::Invalid)?;
+        let expected_levels = if self.n == 0 {
+            0
+        } else {
+            (msb(self.sigma) + 1).div_ceil(2) as usize
+        };
+        if (self.n == 0 && sigma != 0) || self.n_levels != expected_levels {
+            return Err(QwtbError::Invalid);
+        }
+        let levels = self.qvs.get(..self.n_levels).ok_or(QwtbError::Invalid)?;
+        let mut bytes = encode_header::<T, B>(b"QWTB", self.n, LEVEL * levels.len())?;
+        reserve_payload(&mut bytes, HEADER + LEVEL * levels.len(), levels)?;
+        bytes[16..24].copy_from_slice(&sigma.to_le_bytes());
+        write_short(&mut bytes, 24, levels.len())?;
+        for (i, level) in levels.iter().enumerate() {
+            write_level(&mut bytes, HEADER + LEVEL * i, level, self.n)?;
+        }
+        Ok(bytes)
+    }
+}
+
+pub(super) fn encode_header<T, const B: usize>(
+    magic: &[u8; 4],
+    n: usize,
+    directory_bytes: usize,
+) -> Result<Vec<u8>, QwtbError> {
+    if !matches!(B, 256 | 512) {
+        return Err(QwtbError::Unsupported);
+    }
+    let mut bytes = vec![0; HEADER + directory_bytes];
+    bytes[..4].copy_from_slice(magic);
+    bytes[4] = 1;
+    bytes[6] = u8::from(B == 512);
+    bytes[7] = u8::try_from(size_of::<T>()).map_err(|_| QwtbError::Unsupported)?;
+    write_word(&mut bytes, 8, n);
+    Ok(bytes)
+}
+
+pub(super) fn reserve_payload<const B: usize>(
+    bytes: &mut Vec<u8>,
+    start: usize,
+    levels: &[OwnedRSQVector<B>],
+) -> Result<(), QwtbError> {
+    let end = levels
+        .iter()
+        .try_fold(start, |end, level| {
+            let (superblocks, samples) = level.rank_select_data();
+            let end = end
+                .checked_next_multiple_of(align_of::<DataLine>())?
+                .checked_add(std::mem::size_of_val(level.packed_data()))?
+                .checked_add(std::mem::size_of_val(superblocks))?;
+            samples.into_iter().try_fold(end, |end, slice| {
+                end.checked_add(std::mem::size_of_val(slice))
+            })
+        })
+        .ok_or(QwtbError::Invalid)?;
+    bytes
+        .try_reserve_exact(end - bytes.len())
+        .map_err(|_| QwtbError::Invalid)
+}
+
+pub(super) fn write_level<const B: usize>(
+    bytes: &mut Vec<u8>,
+    dir: usize,
+    level: &OwnedRSQVector<B>,
+    n: usize,
+) -> Result<(), QwtbError> {
+    let data = level.packed_data();
+    if level.len() != n || n >= (1 << 43.min(usize::BITS - 4)) || data.len() != n.div_ceil(256) {
+        return Err(QwtbError::Invalid);
+    }
+    write_word(bytes, dir + 16, 2 * n);
+    for (i, offset) in level.symbol_offsets().into_iter().enumerate() {
+        write_word(bytes, dir + 88 + 8 * i, offset);
+    }
+
+    let (superblocks, samples) = level.rank_select_data();
+    bytes.resize(bytes.len().next_multiple_of(align_of::<DataLine>()), 0);
+    let offset = bytes.len();
+    write_word(bytes, dir, offset);
+    bytes[dir + 8..dir + 12].copy_from_slice(&count_bytes(data.len())?);
+    #[cfg(target_endian = "little")]
+    {
+        const {
+            assert!(size_of::<DataLine>() == size_of::<[u128; 4]>());
+        }
+        // Safety: DataLine contains only four initialized u128 words and no padding.
+        bytes.extend_from_slice(unsafe { packed_bytes(data) });
+    }
+    #[cfg(not(target_endian = "little"))]
+    for word in data.iter().flat_map(DataLine::words) {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    let offset = bytes.len();
+    write_word(bytes, dir + 24, offset);
+    bytes[dir + 32..dir + 36].copy_from_slice(&count_bytes(superblocks.len())?);
+    #[cfg(target_endian = "little")]
+    {
+        const {
+            assert!(size_of::<SuperblockPlain>() == size_of::<[u128; 4]>());
+        }
+        // Safety: SuperblockPlain contains only four initialized u128 words and no padding.
+        bytes.extend_from_slice(unsafe { packed_bytes(superblocks) });
+    }
+    #[cfg(not(target_endian = "little"))]
+    for word in superblocks.iter().flat_map(SuperblockPlain::words) {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    for (i, sample) in samples.into_iter().enumerate() {
+        let offset = bytes.len();
+        write_word(bytes, dir + 40 + 8 * i, offset);
+        let count_at = dir + 72 + 4 * i;
+        bytes[count_at..count_at + 4].copy_from_slice(&count_bytes(sample.len())?);
+        #[cfg(target_endian = "little")]
+        // Safety: u32 has no padding.
+        bytes.extend_from_slice(unsafe { packed_bytes(sample) });
+        #[cfg(not(target_endian = "little"))]
+        for id in sample {
+            bytes.extend_from_slice(&id.to_le_bytes());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_endian = "little")]
+// Safety: T must have no padding or uninitialized bytes.
+unsafe fn packed_bytes<T>(values: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
+}
+
+pub(super) fn write_word(bytes: &mut [u8], at: usize, value: usize) {
+    bytes[at..at + 8].copy_from_slice(&(value as u64).to_le_bytes());
+}
+
+pub(super) fn write_short(bytes: &mut [u8], at: usize, value: usize) -> Result<(), QwtbError> {
+    let value = u16::try_from(value).map_err(|_| QwtbError::Invalid)?;
+    bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
+pub(super) fn count_bytes(value: usize) -> Result<[u8; 4], QwtbError> {
+    u32::try_from(value)
+        .map(u32::to_le_bytes)
+        .map_err(|_| QwtbError::Invalid)
 }
 
 pub(super) fn read_level<'a, const B: usize>(
