@@ -287,19 +287,18 @@ Call `to_qwtb_bytes()` on an owned `QWT256` or `QWT512`, or `to_hqwb_bytes()`
 on an owned `HQWT256` or `HQWT512`. The methods also accept their `Pfs` variants;
 the optional prefetch tables are not stored. For example:
 
-```rust,no_run
+```rust
 use qwt::QWT512;
-use std::io::Write;
 
 let tree = QWT512::from(vec![2u32, 19, 2, 241]);
 let bytes = tree.to_qwtb_bytes().unwrap();
-let mut file = std::fs::File::create_new("index.qwtb").unwrap();
-file.write_all(&bytes).unwrap();
 ```
 
 The encoders hold the complete file in memory. The returned `Vec<u8>` is not
 necessarily 64-byte aligned: write it as a whole file for mapping (or copy it
-into aligned storage) before borrowing a nonempty index. Use the matching
+into aligned storage) before borrowing a nonempty index. To publish a file to
+other processes, write and sync a temporary file in the destination directory,
+then atomically publish it without replacing an existing index. Use the matching
 symbol type and block size to reopen it. This does not change Serde serialization.
 
 ## <a name="bib">Bibliography</a>
